@@ -1,0 +1,13 @@
+{
+  "name": "xauusd-companion-server",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "24/7 XAUUSD TwelveData analyzer, SQLite rules/ledger DB, and Expo Push Notification server",
+  "main": "index.mjs",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
