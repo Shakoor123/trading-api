@@ -61,6 +61,8 @@ export function calculateEMA(candles, period) {
   return result;
 }
 
+const VWAP_RESET_OFFSET_SECONDS = 2 * 3600 + 15 * 60; // 3:15 AM IST (21:45 UTC)
+
 export function calculateSessionVWAP(candles) {
   if (candles.length === 0) return [];
   const result = [];
@@ -68,7 +70,7 @@ export function calculateSessionVWAP(candles) {
   let cumPV = 0;
   let cumVol = 0;
   for (const c of candles) {
-    const day = Math.floor(c.time / 86400);
+    const day = Math.floor((c.time + VWAP_RESET_OFFSET_SECONDS) / 86400);
     if (day !== currentDay) {
       currentDay = day;
       cumPV = 0;
