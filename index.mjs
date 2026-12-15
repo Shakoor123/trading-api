@@ -23,6 +23,7 @@ const STEP_MAP = {
   '15m': 900,
   '1h': 3600,
   '4h': 14400,
+  '1d': 86400,
 };
 
 const db = createDatabase();
@@ -70,7 +71,8 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         feedMode: worker.feedMode,
-        candles5mCount: worker.candles5m.length,
+        candles5mCount: (worker.candlesByPair['XAU/USD'] || []).length,
+        pairs: Object.keys(worker.candlesByPair),
         devicesCount: listDevices(db).length,
         apiUsage: getApiUsage(db),
       });
@@ -78,15 +80,19 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/state') {
       const tf = url.searchParams.get('timeframe') || '5m';
+      const pair = url.searchParams.get('pair') || 'XAU/USD';
       const step = STEP_MAP[tf] ?? 300;
-      const candles =
-        step === 300 ? worker.candles5m : aggregateCandles(worker.candles5m, step);
+      const base5m = worker.candlesByPair[pair] || [];
+      const candles = step === 300 ? base5m : aggregateCandles(base5m, step);
 
       return sendJson(res, 200, {
+        pair,
         timeframe: tf,
-        candles5m: worker.candles5m,
+        candles5m: base5m,
         candles,
-        evaluation: worker.lastEvaluation,
+        evaluation: worker.evalByPair[pair] || null,
+        evaluations: worker.evalByPair,
+        latestAlert: worker.latestAlert,
         rules: getRules(db),
         apiUsage: getApiUsage(db),
         feedMode: worker.feedMode,
@@ -100,7 +106,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'PUT' && pathname === '/api/rules') {
       const body = await readBody(req);
       const updated = updateRules(db, body);
-      worker.runAnalysis(false);
+      worker.runAllAnalysis(false);
       return sendJson(res, 200, updated);
     }
 

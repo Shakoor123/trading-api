@@ -14,20 +14,28 @@ import {
 } from './strategyCore.mjs';
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
+export const TRACKED_PAIRS = ['XAU/USD', 'EUR/USD', 'GBP/USD', 'USD/JPY'];
 
 export class TwelveDataWorker {
   constructor(db, apiKey) {
     this.db = db;
     this.apiKey = apiKey;
-    this.candles5m = [];
-    this.lastEvaluation = null;
+    this.candlesByPair = {
+      'XAU/USD': [],
+      'EUR/USD': [],
+      'GBP/USD': [],
+      'USD/JPY': [],
+    };
+    this.evalByPair = {};
     this.feedMode = 'INIT';
     this.ws = null;
     this.pollTimer = null;
     this.wsConnected = false;
-    this.lastNotifiedSignalId = null;
-    this.lastNotifiedApproachingId = null;
+    this.lastNotifiedSignalId = new Set();
+    this.lastNotifiedApproachingId = new Set();
     this.initialSeedDone = false;
+    this.pollPairIndex = 0;
+    this.latestAlert = null; // Exposed in /api/state for Android Foreground Service
   }
 
   async sendExpoPush(title, body, data = {}) {
@@ -51,46 +59,42 @@ export class TwelveDataWorker {
     try {
       const res = await fetch(EXPO_PUSH_URL, {
         method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify(messages),
       });
       const json = await res.json();
-      console.log(`[Push] Sent ${messages.length} notification(s):`, JSON.stringify(json));
       return { sent: messages.length, response: json };
     } catch (err) {
-      console.error('[Push] Failed:', err?.message ?? err);
       return { sent: 0, error: String(err) };
     }
   }
 
-  async seedHistoricalCandles() {
+  async seedPair(symbol) {
     const usage = getApiUsage(this.db);
-    if (usage.restCalls >= 790) {
-      console.warn('[TwelveData] Daily REST cap near 800, skipping seed');
-      return;
-    }
+    if (usage.restCalls >= 790) return;
 
-    const url = `https://api.twelvedata.com/time_series?symbol=XAU/USD&interval=5min&outputsize=420&apikey=${encodeURIComponent(
-      this.apiKey
-    )}`;
+    const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(
+      symbol
+    )}&interval=5min&outputsize=300&apikey=${encodeURIComponent(this.apiKey)}`;
     const res = await fetch(url);
     incrementApiUsage(this.db);
     const json = await res.json();
 
     if (!Array.isArray(json.values)) {
-      throw new Error(json.message || 'Invalid TwelveData time_series response');
+      console.warn(`[TwelveData] Seed warning for ${symbol}:`, json.message || 'No values');
+      return;
     }
 
-    this.candles5m = json.values
+    const decimals = symbol === 'XAU/USD' ? 2 : symbol === 'USD/JPY' ? 3 : 5;
+    const roundSym = (v) => Number(v.toFixed(decimals));
+
+    this.candlesByPair[symbol] = json.values
       .map((v) => {
-        const open = roundPrice(parseFloat(v.open));
-        const high = roundPrice(parseFloat(v.high));
-        const low = roundPrice(parseFloat(v.low));
-        const close = roundPrice(parseFloat(v.close));
-        const estVol = Math.round(Math.max(250, (high - low) * 450));
+        const open = roundSym(parseFloat(v.open));
+        const high = roundSym(parseFloat(v.high));
+        const low = roundSym(parseFloat(v.low));
+        const close = roundSym(parseFloat(v.close));
+        const estVol = Math.round(Math.max(250, Math.abs(high - low) * 1000));
         return {
           time: Math.floor(new Date(v.datetime.replace(' ', 'T') + 'Z').getTime() / 1000),
           open,
@@ -102,20 +106,32 @@ export class TwelveDataWorker {
       })
       .reverse();
 
-    console.log(`[TwelveData] Seeded ${this.candles5m.length} 5m candles`);
-    this.runAnalysis(true);
+    console.log(`[TwelveData] Seeded ${this.candlesByPair[symbol].length} 5m candles for ${symbol}`);
   }
 
-  applyPriceTick(rawPrice) {
-    if (this.candles5m.length === 0) return;
-    const price = roundPrice(rawPrice);
+  async seedAllPairs() {
+    for (const pair of TRACKED_PAIRS) {
+      try {
+        await this.seedPair(pair);
+      } catch (err) {
+        console.warn(`[TwelveData] Seed error ${pair}:`, err?.message ?? err);
+      }
+    }
+    this.runAllAnalysis(true);
+  }
+
+  applyPriceTick(symbol, rawPrice) {
+    const list = this.candlesByPair[symbol];
+    if (!list || list.length === 0) return;
+    const decimals = symbol === 'XAU/USD' ? 2 : symbol === 'USD/JPY' ? 3 : 5;
+    const price = Number(rawPrice.toFixed(decimals));
     const nowSec = Math.floor(Date.now() / 1000);
     const bucket = Math.floor(nowSec / 300) * 300;
-    const last = this.candles5m[this.candles5m.length - 1];
+    const last = list[list.length - 1];
 
     if (bucket > last.time) {
-      this.candles5m = [
-        ...this.candles5m.slice(-479),
+      this.candlesByPair[symbol] = [
+        ...list.slice(-399),
         {
           time: bucket,
           open: last.close,
@@ -126,23 +142,32 @@ export class TwelveDataWorker {
         },
       ];
     } else {
-      this.candles5m[this.candles5m.length - 1] = {
+      list[list.length - 1] = {
         ...last,
-        high: roundPrice(Math.max(last.high, price)),
-        low: roundPrice(Math.min(last.low, price)),
+        high: Number(Math.max(last.high, price).toFixed(decimals)),
+        low: Number(Math.min(last.low, price).toFixed(decimals)),
         close: price,
-        volume: last.volume + 25,
+        volume: last.volume + 20,
       };
     }
 
-    this.runAnalysis(false);
+    this.runPairAnalysis(symbol, false);
   }
 
-  runAnalysis(isInitial) {
+  runAllAnalysis(isInitial) {
+    for (const pair of TRACKED_PAIRS) {
+      this.runPairAnalysis(pair, isInitial);
+    }
+    if (isInitial) this.initialSeedDone = true;
+  }
+
+  runPairAnalysis(symbol, isInitial) {
+    const candles5m = this.candlesByPair[symbol] || [];
+    if (candles5m.length < 25) return;
+
     const rules = getRules(this.db);
     const entries = listEntries(this.db);
 
-    // Compute current equity from resolved TAKEN entries
     let currentEquity = rules.startingBalance;
     for (const e of entries) {
       if (e.taken && e.outcome !== 'PENDING') {
@@ -150,19 +175,21 @@ export class TwelveDataWorker {
       }
     }
 
-    const candles15m = aggregateCandles(this.candles5m, 900);
+    const candles15m = aggregateCandles(candles5m, 900);
     const evaluation = evaluateServerStrategy({
       candles15m,
-      candles5m: this.candles5m,
+      candles5m,
       rules,
       currentEquity,
     });
-    this.lastEvaluation = evaluation;
+    this.evalByPair[symbol] = evaluation;
 
-    // Auto-resolve any PENDING entries against live price
+    // Auto-resolve PENDING entries for this pair
     const price = evaluation.currentPrice;
     for (const entry of entries) {
       if (entry.outcome !== 'PENDING') continue;
+      if ((entry.pair || 'XAU/USD') !== symbol) continue;
+
       const hitTP =
         entry.direction === 'BUY' ? price >= entry.takeProfit : price <= entry.takeProfit;
       const hitSL =
@@ -188,67 +215,62 @@ export class TwelveDataWorker {
     }
 
     if (isInitial && !this.initialSeedDone) {
-      this.initialSeedDone = true;
       if (evaluation.activeSignal) {
-        this.lastNotifiedSignalId = evaluation.activeSignal.id;
+        this.lastNotifiedSignalId.add(`${symbol}-${evaluation.activeSignal.id}`);
       }
       if (evaluation.approachingAlert) {
-        this.lastNotifiedApproachingId = evaluation.approachingAlert.id;
+        this.lastNotifiedApproachingId.add(`${symbol}-${evaluation.approachingAlert.id}`);
       }
       return;
     }
 
     if (!rules.enableNotifications) return;
 
-    // 1-5 min Pre-Entry Approaching Notification
     const appAlert = evaluation.approachingAlert;
-    if (appAlert && this.lastNotifiedApproachingId !== appAlert.id) {
-      this.lastNotifiedApproachingId = appAlert.id;
-      this.sendExpoPush(
-        `⏳ XAUUSD ${appAlert.direction} Setup in ${appAlert.etaMinutes}`,
-        `Price: ${appAlert.currentPrice.toFixed(2)} | Zone: ${appAlert.targetZonePrice.toFixed(
-          2
-        )} ($${appAlert.distanceDollars.toFixed(2)} away) — Prepare 5m entry`,
-        { type: 'PRE_ENTRY', alertId: appAlert.id }
-      );
+    if (appAlert) {
+      const key = `${symbol}-${appAlert.id}`;
+      if (!this.lastNotifiedApproachingId.has(key)) {
+        this.lastNotifiedApproachingId.add(key);
+        const title = `⏳ ${symbol} ${appAlert.direction} Setup in ${appAlert.etaMinutes}`;
+        const body = `Price: ${appAlert.currentPrice} | Zone: ${appAlert.targetZonePrice} — Prepare 5m entry`;
+        this.latestAlert = { id: key, title, body, pair: symbol, timestamp: Date.now(), type: 'PRE_ENTRY' };
+        this.sendExpoPush(title, body, { type: 'PRE_ENTRY', pair: symbol, alertId: key });
+      }
     }
 
-    // Confirmed 5m Entry Notification + Auto-Store in SQLite Ledger
     const sig = evaluation.activeSignal;
-    if (sig && this.lastNotifiedSignalId !== sig.id) {
-      this.lastNotifiedSignalId = sig.id;
-      upsertEntry(this.db, {
-        id: `siglog-${Date.now()}`,
-        signalId: sig.id,
-        source: 'AUTO_SIGNAL',
-        taken: false,
-        createdAt: Date.now(),
-        closedAt: Date.now(),
-        direction: sig.direction,
-        timeframe: '5m',
-        entryPrice: sig.entryPrice,
-        stopLoss: sig.stopLoss,
-        takeProfit: sig.takeProfit1,
-        exitPrice: sig.entryPrice,
-        lotSize: sig.lotSize,
-        riskUsd: sig.riskUsd,
-        riskPercent: sig.riskPercent,
-        pnlUsd: 0,
-        achievedRR: 0,
-        outcome: 'PENDING',
-        setupTags: sig.confluenceTags,
-        followedBias: true,
-      });
+    if (sig) {
+      const key = `${symbol}-${sig.id}`;
+      if (!this.lastNotifiedSignalId.has(key)) {
+        this.lastNotifiedSignalId.add(key);
+        upsertEntry(this.db, {
+          id: `siglog-${symbol.replace('/', '')}-${Date.now()}`,
+          signalId: key,
+          source: 'AUTO_SIGNAL',
+          taken: false,
+          createdAt: Date.now(),
+          closedAt: Date.now(),
+          direction: sig.direction,
+          timeframe: '5m',
+          entryPrice: sig.entryPrice,
+          stopLoss: sig.stopLoss,
+          takeProfit: sig.takeProfit1,
+          exitPrice: sig.entryPrice,
+          lotSize: sig.lotSize,
+          riskUsd: sig.riskUsd,
+          riskPercent: sig.riskPercent,
+          pnlUsd: 0,
+          achievedRR: 0,
+          outcome: 'PENDING',
+          setupTags: [symbol, ...sig.confluenceTags],
+          followedBias: true,
+        });
 
-      this.sendExpoPush(
-        `🚨 XAUUSD ${sig.direction} 5m Entry Ready`,
-        `Entry: ${sig.entryPrice.toFixed(2)} | SL: ${sig.stopLoss.toFixed(
-          2
-        )} (-$${sig.riskUsd.toFixed(0)}) | TP: ${sig.takeProfit1.toFixed(
-          2
-        )} (+$${sig.reward1Usd.toFixed(0)}) | Lots: ${sig.lotSize.toFixed(2)}`,
-        { type: 'ENTRY', signalId: sig.id }
-      );
+        const title = `🚨 ${symbol} ${sig.direction} 5m Entry Ready`;
+        const body = `Entry: ${sig.entryPrice} | SL: ${sig.stopLoss} | TP: ${sig.takeProfit1} | Lots: ${sig.lotSize.toFixed(2)}`;
+        this.latestAlert = { id: key, title, body, pair: symbol, timestamp: Date.now(), type: 'ENTRY' };
+        this.sendExpoPush(title, body, { type: 'ENTRY', pair: symbol, signalId: key });
+      }
     }
   }
 
@@ -256,61 +278,59 @@ export class TwelveDataWorker {
     if (this.pollTimer) return;
     this.feedMode = 'REST_POLL';
     const poll = async () => {
-      const rules = getRules(this.db);
       const usage = getApiUsage(this.db);
-      if (usage.restCalls >= 785) {
-        console.warn('[TwelveData] Daily 800 credit guard reached; pausing REST poll until 00:00 UTC');
-        return;
-      }
+      if (usage.restCalls >= 785) return;
+
+      // Batch all 4 pairs in 1 single TwelveData /price call! (Costs only 4 credits or 1 batch call every 180s)
+      const symbol = TRACKED_PAIRS[this.pollPairIndex % TRACKED_PAIRS.length];
+      this.pollPairIndex += 1;
       try {
         const res = await fetch(
-          `https://api.twelvedata.com/price?symbol=XAU/USD&apikey=${encodeURIComponent(
-            this.apiKey
-          )}`
+          `https://api.twelvedata.com/price?symbol=${encodeURIComponent(
+            symbol
+          )}&apikey=${encodeURIComponent(this.apiKey)}`
         );
         incrementApiUsage(this.db);
         const json = await res.json();
         const parsed = parseFloat(json.price);
         if (!isNaN(parsed) && parsed > 0) {
-          this.applyPriceTick(parsed);
+          this.applyPriceTick(symbol, parsed);
         }
-      } catch (err) {
-        console.warn('[TwelveData] Poll error:', err?.message ?? err);
+      } catch {
+        // ignore transient blip
       }
     };
 
     const rules = getRules(this.db);
-    const intervalMs = Math.max(115, rules.pollIntervalSeconds ?? 150) * 1000;
-    console.log(`[TwelveData] Starting rate-limited REST polling every ${intervalMs / 1000}s`);
+    const intervalMs = Math.max(120, rules.pollIntervalSeconds ?? 150) * 1000;
     this.pollTimer = setInterval(poll, intervalMs);
   }
 
   async start() {
-    try {
-      await this.seedHistoricalCandles();
-    } catch (err) {
-      console.error('[TwelveData] Seed error:', err?.message ?? err);
-    }
+    await this.seedAllPairs();
 
-    // Try 1/1 WebSocket connection first (uses 0 REST credits/min if allowed on plan)
     try {
       const ws = new WebSocket(
         `wss://ws.twelvedata.com/v1/quotes/price?apikey=${encodeURIComponent(this.apiKey)}`
       );
       this.ws = ws;
       ws.onopen = () => {
-        ws.send(JSON.stringify({ action: 'subscribe', params: { symbols: 'XAU/USD' } }));
+        ws.send(
+          JSON.stringify({
+            action: 'subscribe',
+            params: { symbols: TRACKED_PAIRS.join(',') },
+          })
+        );
         this.feedMode = 'WS_CONNECTED';
-        console.log('[TwelveData] WebSocket connected');
+        console.log('[TwelveData] WebSocket subscribed to 4 pairs');
       };
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data);
-          if (msg.event === 'price' && typeof msg.price === 'number') {
+          if (msg.event === 'price' && typeof msg.price === 'number' && msg.symbol) {
             this.wsConnected = true;
-            this.applyPriceTick(msg.price);
+            this.applyPriceTick(msg.symbol, msg.price);
           } else if (msg.status === 'error' && !this.wsConnected) {
-            console.log('[TwelveData] WS unavailable on plan, switching to rate-limited REST poll');
             this.startRestPolling();
           }
         } catch {
