@@ -10,7 +10,7 @@ export const DEFAULT_RULES = {
   riskPercent: 0.5,
   targetRR1: 2.0,
   targetRR2: 3.0,
-  enableSessionFilter: true,
+  enableSessionFilter: false,
   sessionStartUtc: 7,
   sessionEndUtc: 17,
   enableAtrGuard: true,

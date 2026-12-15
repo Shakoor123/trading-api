@@ -47,7 +47,7 @@ export class TwelveDataWorker {
       .map((d) => ({
         to: d.token,
         sound: 'signal_alert.wav',
-        channelId: 'xauusd-signals-v2',
+        channelId: 'tradesage-alerts-v3',
         priority: 'high',
         title,
         body,

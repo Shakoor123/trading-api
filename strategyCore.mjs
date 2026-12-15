@@ -1,4 +1,11 @@
 export function roundPrice(price) {
+  const abs = Math.abs(price);
+  if (abs > 0 && abs < 10) {
+    return Math.round(price * 100000) / 100000;
+  }
+  if (abs >= 10 && abs < 500) {
+    return Math.round(price * 1000) / 1000;
+  }
   return Math.round(price * 100) / 100;
 }
 
